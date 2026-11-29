@@ -1364,6 +1364,20 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
     store.set('proj_'+id, JSON.stringify({ files:f, current:store.get('current','index.html'), history:[], log:[], cinstr:'' }));
     store.set('projects', JSON.stringify(projects)); store.set('active', id);
   }
+  // pulihkan proyek "yatim": datanya ada tapi tidak tercantum di daftar (mis. tertimpa saat memulihkan cadangan)
+  try{
+    const known = new Set(projects.map(p => p.id)); let found = 0;
+    for(let i = 0; i < localStorage.length; i++){
+      const k = localStorage.key(i), m = k && k.match(/^aca_proj_(.+)$/);
+      if(!m || known.has(m[1])) continue;
+      const d = readJSON('proj_' + m[1], null); if(!d || !d.files) continue;
+      if(!(d.history || []).length && JSON.stringify(d.files) === JSON.stringify(STARTER)) continue; // proyek bawaan yang belum pernah dipakai
+      const first = (d.history || []).find(h => h.role === 'user');
+      const guess = first ? String(first.text).replace(/^File proyek saat ini:[\s\S]*Permintaan: /, '').replace(/\s+/g, ' ').slice(0, 30) : Object.keys(d.files)[0];
+      projects.push({ id:m[1], name:'♻️ ' + (guess || 'Proyek dipulihkan'), updated:Date.now() - found }); known.add(m[1]); found++;
+    }
+    if(found){ store.set('projects', JSON.stringify(projects)); window.__recovered = found; }
+  }catch(e){}
   activeId = store.get('active', projects[0].id);
   if(!projects.some(p => p.id === activeId)) activeId = projects[0].id;
   loadProjectData(activeId);
@@ -1381,9 +1395,10 @@ function loadProjectData(id){
 }
 let saveTimer = null, warnedFull = false;
 function saveProject(){ clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 400); }
+let restoring = false;
 function saveNow(){
   clearTimeout(saveTimer);
-  if(!activeId) return;
+  if(!activeId || restoring) return;
   const data = { files, current, history: history.slice(-60), log: serializeLog(), cinstr: cInstr, turns: turnsForSave(), lastTurn };
   const ok = store.set('proj_'+activeId, JSON.stringify(data));
   const meta = projects.find(p => p.id === activeId); if(meta) meta.updated = Date.now();
@@ -5943,14 +5958,16 @@ $('#bakIn').onclick = () => {
     try{
       const r = await restoreStream(f, { withMedia, onProg: (b, n) => info.textContent = `📥 Memulihkan… ${Math.round(b / f.size * 100)}% · ${n} data` });
       if(!r.ls) throw new Error('bagian pengaturan tidak ditemukan');
+      restoring = true; clearTimeout(saveTimer);
       let lsn = 0;
       for(const [k, v] of Object.entries(r.ls)){ try{ localStorage.setItem(k, v); lsn++; }catch(e){ alert('Ruang penyimpanan browser penuh saat memulihkan ' + k + '. Sisa data dilewati.'); break; } }
       alert(`Selesai: ${lsn} pengaturan + ${r.n} data dipulihkan${r.skipped ? `, ${r.skipped} media dilewati` : ''}. Halaman akan dimuat ulang.`);
       location.reload();
-    }catch(e){ info.textContent = ''; alert('Gagal memulihkan: ' + e.message); }
+    }catch(e){ restoring = false; info.textContent = ''; alert('Gagal memulihkan: ' + e.message); }
   };
   i.click();
 };
+if(window.__recovered) setTimeout(() => addMsg('s', `♻️ ${window.__recovered} proyek yang sempat hilang dari daftar ditemukan kembali (bertanda ♻️). Buka 📁 untuk melihat & mengganti namanya.`).dataset.nosave = '1', 800);
 // ---------- 🔗 Terbitkan karya ----------
 const pubListGet = () => readJSON('published', []) || [];
 async function publishHtml(title, html, extra = {}){
