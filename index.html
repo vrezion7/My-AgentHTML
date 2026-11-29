@@ -5875,35 +5875,82 @@ drawSiteInfo();
 // ---------- Cadangan semua data ----------
 $('#bakOut').onclick = async () => {
   const withMedia = confirm('Sertakan galeri Studio & aset gambar/video (file bisa besar)?\n\nOK = sertakan, Batal = hanya pengaturan, proyek, memori, dan riwayat.');
-  const parts = ['{"v":1,"app":"aca","t":' + Date.now() + ',"ls":'];
+  const info = $('#siteInfo'), old = info.textContent;
+  // dibangun bertahap: potongan teks segera digabung ke Blob supaya RAM tidak penuh
+  let blob = new Blob([]), parts = [], size = 0;
+  const flush = () => { if(parts.length){ blob = new Blob([blob, ...parts]); parts = []; size = 0; } };
+  const push = t => { parts.push(t); size += t.length; if(size > 4e6) flush(); };
+  push('{"v":1,"app":"aca","t":' + Date.now() + ',"ls":');
   const ls = {}; for(let i = 0; i < localStorage.length; i++){ const k = localStorage.key(i); if(k.startsWith('aca_')) ls[k] = localStorage.getItem(k); }
-  parts.push(JSON.stringify(ls), ',"idb":{');
+  push(JSON.stringify(ls)); push(',"idb":{');
   const keys = await idb.keys(''); let first = true, n = 0;
   for(const k of keys){
     if(!withMedia && /\|(g|gr|a)\|/.test(String(k))) continue;
     const v = await idb.get(k); if(v === undefined) continue;
-    parts.push((first ? '' : ',') + JSON.stringify(String(k)) + ':' + JSON.stringify(v)); first = false; n++;
+    push((first ? '' : ',') + JSON.stringify(String(k)) + ':' + JSON.stringify(v)); first = false; n++;
+    if(n % 20 === 0) info.textContent = `💾 Mencadangkan… ${n} data`;
   }
-  parts.push('}}');
-  const b = new Blob(parts, { type:'application/json' });
-  download(b, `cadangan-agent-${new Date().toISOString().slice(0, 10)}.json`);
-  alert(`Cadangan dibuat: ${Object.keys(ls).length} pengaturan + ${n} data (${fmtBytes(b.size)}). Simpan baik-baik; file ini berisi API key.`);
+  push('}}'); flush(); info.textContent = old;
+  download(blob, `cadangan-agent${withMedia ? '' : '-ringan'}-${new Date().toISOString().slice(0, 10)}.json`);
+  alert(`Cadangan dibuat: ${Object.keys(ls).length} pengaturan + ${n} data (${fmtBytes(blob.size)}). Simpan baik-baik; file ini berisi API key.`);
 };
-$('#bakIn').onclick = async () => {
+// Pemulihan bertahap: file dibaca per potongan & tiap data langsung disimpan, jadi aman untuk HP ber-RAM kecil
+async function restoreStream(file, { withMedia, onProg }){
+  const rd = file.stream().getReader(), dec = new TextDecoder();
+  let buf = '', i = 0, depth = 0, inStr = false, esc = false, read = 0;
+  let key = null, keyStart = -1, valStart = -1, idbMode = false, entStart = -1, ls = null, meta = {}, n = 0, skipped = 0;
+  const handleEntry = async txt => {
+    const ci = txt.indexOf('":'); const k = JSON.parse(txt.slice(0, ci + 1));
+    if(!withMedia && /\|(g|gr|a)\|/.test(k)){ skipped++; return; }
+    await idb.set(k, JSON.parse(txt.slice(ci + 2))); n++;
+  };
+  for(;;){
+    const { value, done } = await rd.read();
+    if(value){ buf += dec.decode(value, { stream:true }); read += value.length; }
+    if(done) buf += dec.decode();
+    while(i < buf.length){
+      const c = buf[i];
+      if(inStr){ if(esc) esc = false; else if(c === '\\') esc = true; else if(c === '"'){ inStr = false; if(depth === 1 && key === null && keyStart >= 0){ key = JSON.parse(buf.slice(keyStart, i + 1)); keyStart = -1; } } i++; continue; }
+      if(c === '"'){ inStr = true; if(depth === 1 && key === null) keyStart = i; i++; continue; }
+      if(c === ':' && depth === 1 && key !== null && valStart < 0){ valStart = i + 1; if(key === 'idb'){ idbMode = true; } i++; continue; }
+      if(c === '{' || c === '['){ depth++; if(idbMode && depth === 2) entStart = i + 1; i++; continue; }
+      if(c === '}' || c === ']'){
+        if(idbMode && depth === 2){ const e = buf.slice(entStart, i).trim(); if(e) await handleEntry(e); idbMode = false; key = null; valStart = -1; depth--; i++; buf = buf.slice(i); i = 0; continue; }
+        depth--; i++; continue;
+      }
+      if(c === ',' && idbMode && depth === 2){ await handleEntry(buf.slice(entStart, i).trim()); buf = buf.slice(i + 1); i = 0; entStart = 0; onProg && onProg(read, n); continue; }
+      if(c === ',' && depth === 1 && key !== null){
+        const v = JSON.parse(buf.slice(valStart, i)); if(key === 'ls') ls = v; else meta[key] = v;
+        key = null; valStart = -1; buf = buf.slice(i + 1); i = 0; continue;
+      }
+      i++;
+    }
+    if(idbMode && entStart > 0){ buf = buf.slice(entStart); i -= entStart; entStart = 0; }
+    if(done) break;
+  }
+  return { ls, meta, n, skipped };
+}
+$('#bakIn').onclick = () => {
   const i = document.createElement('input'); i.type = 'file'; i.accept = '.json,application/json';
   i.onchange = async () => {
     const f = i.files[0]; if(!f) return;
-    let d; try{ d = JSON.parse(await f.text()); }catch(e){ return alert('File cadangan rusak atau bukan JSON.'); }
-    if(!d || d.app !== 'aca' || !d.ls) return alert('Ini bukan file cadangan agent.');
-    if(!confirm(`Pulihkan cadangan dari ${new Date(d.t).toLocaleString('id-ID')}? Pengaturan & proyek di sini akan DITIMPA.`)) return;
-    for(const [k, v] of Object.entries(d.ls)) try{ localStorage.setItem(k, v); }catch(e){ return alert('Ruang penyimpanan browser penuh saat memulihkan ' + k); }
-    let n = 0; for(const [k, v] of Object.entries(d.idb || {})){ await idb.set(k, v); n++; }
-    alert(`Selesai: ${Object.keys(d.ls).length} pengaturan + ${n} data dipulihkan. Halaman akan dimuat ulang.`);
-    location.reload();
+    const head = await f.slice(0, 200).text();
+    if(!/"app"\s*:\s*"aca"/.test(head)) return alert('Ini bukan file cadangan agent.');
+    const t = +(head.match(/"t"\s*:\s*(\d+)/) || [])[1];
+    if(!confirm(`Pulihkan cadangan ${fmtBytes(f.size)}${t ? ' dari ' + new Date(t).toLocaleString('id-ID') : ''}? Pengaturan & proyek di sini akan DITIMPA.`)) return;
+    const withMedia = f.size < 8e6 || confirm('Pulihkan juga galeri Studio & aset (gambar/video)?\n\nOK = ya (lebih lama), Batal = lewati media supaya ringan.');
+    const info = $('#siteInfo');
+    try{
+      const r = await restoreStream(f, { withMedia, onProg: (b, n) => info.textContent = `📥 Memulihkan… ${Math.round(b / f.size * 100)}% · ${n} data` });
+      if(!r.ls) throw new Error('bagian pengaturan tidak ditemukan');
+      let lsn = 0;
+      for(const [k, v] of Object.entries(r.ls)){ try{ localStorage.setItem(k, v); lsn++; }catch(e){ alert('Ruang penyimpanan browser penuh saat memulihkan ' + k + '. Sisa data dilewati.'); break; } }
+      alert(`Selesai: ${lsn} pengaturan + ${r.n} data dipulihkan${r.skipped ? `, ${r.skipped} media dilewati` : ''}. Halaman akan dimuat ulang.`);
+      location.reload();
+    }catch(e){ info.textContent = ''; alert('Gagal memulihkan: ' + e.message); }
   };
   i.click();
 };
-
 // ---------- 🔗 Terbitkan karya ----------
 const pubListGet = () => readJSON('published', []) || [];
 async function publishHtml(title, html, extra = {}){
